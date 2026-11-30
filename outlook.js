@@ -3,7 +3,7 @@
 const Outlook = {
   render() {
     const el = $("#cOutlook"), om = S.d.om, h = om && om.hourly;
-    if (!h || !S.days || !S.days.length) { el.hidden = true; return; }
+    if ((!h && !nwsPeriods()) || !S.days || !S.days.length) { el.hidden = true; return; }
     el.hidden = false;
     let day = "", week = "";
     try { day = this.dayText(h); } catch (e) { console.error(e); }
@@ -39,47 +39,98 @@ const Outlook = {
     if (!parts.length) return s.gust < 15 ? `Dry, with light wind ${when}.` : `Dry ${when}.`;
     return parts.join(" ") + ".";
   },
-  // NWS forecast periods are the authority for sky, highs, lows, rain chance and wind; the model only adds timing
+  // NWS periods set sky, temps, wind and chances; NWS hourly sets the timing inside each period; the NWS grid sets amounts
   dayText(h) {
-    const P = S.d.fc && S.d.fc.properties && S.d.fc.properties.periods;
-    if (!P || P.length < 3) return this.dayTextModel(h);
-    const i0 = omIndexNow(h.time), out = [];
-    const al = alertsList();
+    const P = nwsPeriods();
+    if (!P) return h ? this.dayTextModel(h) : "";
+    const out = [], al = alertsList();
     if (al.length) { const a = al[0].properties, until = a.ends || a.expires; out.push(`There's a ${esc(a.event)} in effect${until ? ` until ${fmt(new Date(until), { weekday: "short", hour: "numeric", minute: "2-digit" })}` : ""}.`); }
-    const dayP = P[0].isDaytime ? P[0] : P[1], nightP = P[0].isDaytime ? P[1] : P[0];
-    const dayWord = dateKey(new Date(dayP.startTime)) === dateKey(new Date()) ? "today" : "tomorrow";
-    const nightWord = /overnight/i.test(nightP.name) ? "overnight" : "tonight";
-    const dayKey = dateKey(new Date(dayP.startTime));
-    const daySent = () => {
-      let sky = nwsSky(dayP.shortForecast);
-      if (/fog|low cloud|then/i.test(dayP.shortForecast) && h.cloud_cover_low) {
-        const clear = this.idxFor(h, dayKey, 8, 14, i0).find(i => (h.cloud_cover_low[i] ?? 0) < 40);
-        if (clear != null) sky += `, clearing around ${hourLbl(new Date(h.time[clear] * 1000))}`;
-      }
-      return `${cap(sky)} ${dayWord}, with a high near ${Td(dayP.temperature)}.`;
-    };
-    const nightSent = () => `${cap(nwsSky(nightP.shortForecast))} ${nightWord}, with a low around ${Td(nightP.temperature)}.`;
-    const extras = () => {
-      const pop = (dayP.probabilityOfPrecipitation && dayP.probabilityOfPrecipitation.value) || 0;
-      const g = nwsGust(dayP), w = nwsWind(dayP), parts = [];
-      if (pop >= 30) {
-        const idx = this.idxFor(h, dayKey, 6, 20, i0); let best = null;
-        idx.forEach(i => { const v = h.precipitation_probability[i] || 0; if (v >= 20 && (!best || v > best[0])) best = [v, i]; });
-        parts.push(`${Math.round(pop)}% chance of ${/snow/i.test(dayP.shortForecast) ? "snow" : /shower/i.test(dayP.shortForecast) ? "showers" : "rain"}${best ? `, mainly around ${hourLbl(new Date(h.time[best[1]] * 1000))}` : ""}`);
-      }
-      if (g >= 35) parts.push(`${parts.length ? "and windy" : "Windy"}, with gusts up to ${W(g)}`);
-      else if (g >= 25) parts.push(`${parts.length ? "and breezy" : "Breezy"}, with gusts up to ${W(g)}`);
-      const wet = /rain|shower|drizzle|snow|storm|chance/i.test(dayP.shortForecast);
-      if (!parts.length) return wet ? (w <= 10 ? "Light wind." : `Wind around ${W(w)}.`) : w <= 10 ? "Dry, with light wind." : `Dry, with wind around ${W(w)}.`;
-      return parts.join(" ") + ".";
-    };
-    if (P[0].isDaytime) { out.push(daySent(), extras(), nightSent()); }
-    else { out.push(nightSent(), daySent(), extras()); }
-    const ti = this.stats(h, this.idxFor(h, dayKey, 9, 16, i0));
-    if (ti && ti.uv >= 7) out.push(`UV gets up to ${Math.round(ti.uv)} midday.`);
+    const i = new Date(P[0].endTime) - Date.now() < 90 * 60e3 ? 1 : 0; // skip a period that's nearly over, like "This Afternoon" at 5pm
+    const a = P[i], b = P[i + 1];
+    out.push(this.periodText(a, h));
+    if (b) out.push(this.periodText(b, h));
+    const dayP = a.isDaytime ? a : b;
+    if (h && dayP) { const ti = this.stats(h, this.idxFor(h, dateKey(new Date(dayP.startTime)), 9, 16, omIndexNow(h.time))); if (ti && ti.uv >= 7) out.push(`UV gets up to ${Math.round(ti.uv)} midday.`); }
     const aq = S.d.aq && S.d.aq.current && S.d.aq.current.us_aqi;
     if (aq > 100) out.push(`Air quality is ${aqiCat(aq)[1].toLowerCase()} right now (AQI ${Math.round(aq)}).`);
     return out.join(" ");
+  },
+  periodText(p, h) {
+    const t0 = Math.max(Date.now(), new Date(p.startTime).getTime()), t1 = new Date(p.endTime).getTime();
+    const today = dateKey(new Date(p.startTime)) === dateKey(new Date());
+    const word = p.isDaytime ? (today ? "today" : "tomorrow") : /overnight/i.test(p.name) ? "overnight" : "tonight";
+    const hrs = nwsHours(t0, t1), wx = this.wxPhrase(p, hrs, word, today, h);
+    const df = p.detailedForecast || "", tail = [];
+    if (/thunder/i.test(df + p.shortForecast) && !/thunder/i.test(wx)) tail.push(/thunderstorms (are )?likely/i.test(df) ? "thunderstorms likely" : "a chance of thunderstorms");
+    tail.push(p.isDaytime ? `a high near ${Td(p.temperature)}` : `a low around ${Td(p.temperature)}`);
+    let s = `${cap(wx)}, with ${list(tail)}.`;
+    const wet = hrs.length ? hrs.some(x => hrLvl(x) > 0) : WET.test(p.shortForecast) && popOf(p) >= 30;
+    const amt = wet ? this.amount(p, t0, t1) : "", wnd = windTxt(p);
+    if (amt || wnd) s += " " + cap(amt && wnd ? `${amt}, with ${wnd}` : amt || wnd) + ".";
+    return s;
+  },
+  // "a chance of light rain this afternoon, becoming steadier around 4pm"
+  wxPhrase(p, hrs, word, today, h) {
+    const lv = hrs.map(hrLvl);
+    if (!hrs.length || lv.every(v => v === 0)) {
+      let sky = nwsSky(p.shortForecast);
+      if (/fog|low cloud/i.test(p.shortForecast) && h && h.cloud_cover_low && p.isDaytime) {
+        const clear = this.idxFor(h, dateKey(new Date(p.startTime)), 8, 14, omIndexNow(h.time)).find(i => (h.cloud_cover_low[i] ?? 0) < 40);
+        if (clear != null) return `${sky} ${word}, clearing around ${hourLbl(new Date(h.time[clear] * 1000))}`;
+      }
+      return `${sky} ${word}`;
+    }
+    // runs of hours at the same level, with one-hour blips folded into the run before
+    let segs = [];
+    hrs.forEach((x, i) => { const l = lv[i], last = segs[segs.length - 1]; if (last && last.l === l) { last.e = i; if (popOf(x) > popOf(last.x)) last.x = x; } else segs.push({ l, s: i, e: i, x }); });
+    for (let k = 1; k < segs.length;) {
+      const g = segs[k], pv = segs[k - 1];
+      if (g.e === g.s || pv.l === g.l) { pv.e = g.e; if (pv.l === g.l && popOf(g.x) > popOf(pv.x)) pv.x = g.x; segs.splice(k, 1); if (k < segs.length && segs[k].l === pv.l) { pv.e = segs[k].e; segs.splice(k, 1); } }
+      else k++;
+    }
+    if (segs.length > 1 && segs[0].e === segs[0].s) { segs[1].s = 0; segs.shift(); }
+    segs = segs.slice(0, 3);
+    const sky = skyOf(p);
+    const desc = g => {
+      const n = precipNoun(g.x.shortForecast), pop = popOf(g.x);
+      if (g.l === 0) return sky || "dry";
+      if (g.l === 1) return pop >= 60 ? `${n.full} likely` : `a chance of ${n.full}`;
+      if (g.l === 2) return n.full;
+      return `heavy ${n.base}`;
+    };
+    const when = g => {
+      const a = hrs[g.s].t.getTime(), b = hrs[g.e].t.getTime() + 3600e3, mid = localHour(new Date((a + b) / 2));
+      if (!p.isDaytime) return mid >= 17 ? "this evening" : "overnight";
+      const part = mid < 12 ? "morning" : mid < 17 ? "afternoon" : "evening";
+      return today ? `this ${part}` : `tomorrow ${part}`;
+    };
+    const trans = (a, b) => {
+      const t = hourLbl(hrs[b.s].t);
+      if (b.l === 0) return `ending around ${t}`;
+      if (b.l > a.l) {
+        if (a.l === 0) return `then ${desc(b)} after ${t}`;
+        if (b.l === 3) return precipNoun(a.x.shortForecast).base === precipNoun(b.x.shortForecast).base ? `turning heavy after ${t}` : `then ${desc(b)} after ${t}`;
+        return `becoming steadier around ${t}`;
+      }
+      return b.l === 1 ? `tapering to ${desc(b)} after ${t}` : `easing after ${t}`;
+    };
+    let s = segs.length === 1 ? `${desc(segs[0])} ${word}` : `${desc(segs[0])} ${when(segs[0])}`;
+    for (let k = 1; k < segs.length; k++) s += ", " + trans(segs[k - 1], segs[k]);
+    return s;
+  },
+  // rain or snow for a window from the NWS grid; NWS's own text line as a fallback
+  amount(p, t0, t1) {
+    const g = S.d.grid, sf = p.shortForecast;
+    if (g) {
+      if (/snow/i.test(sf)) { const sn = gridSum(g.snow, t0, t1); if (sn != null && sn >= 0.5) return `${snowAmt(sn)} of snow`; }
+      const q = gridSum(g.qpf, t0, t1);
+      if (q != null) return q < 0.02 ? "" : `${rainAmt(q)} of rain`;
+    }
+    const df = p.detailedForecast || "";
+    const m = /new (?:rainfall|precipitation) amounts? (?:of )?(.+?) possible/i.exec(df);
+    if (m) return `${m[1].replace(/^between /i, "").replace(/ and /, " to ")} of rain`;
+    const sm = /new snow accumulation (?:of )?(.+?) possible/i.exec(df);
+    return sm ? `${sm[1]} of snow` : "";
   },
   dayTextModel(h) {
     const i0 = omIndexNow(h.time), nowH = localHour(new Date());
@@ -116,28 +167,60 @@ const Outlook = {
     const maxD = D.reduce((a, b) => b.hi > a.hi ? b : a), minD = D.reduce((a, b) => b.hi < a.hi ? b : a);
     if (diff >= 5) out.push(`Warming through the week, from ${Td(D[0].hi)} ${name(D[0])} up to ${Td(maxD.hi)} by ${name(maxD)}.`);
     else if (diff <= -5) out.push(`Cooling as the week goes on, with highs sliding from ${Td(D[0].hi)} ${name(D[0])} to ${Td(minD.hi)} by ${name(minD)}.`);
-    else out.push(`Highs stay pretty steady, in the ${tens(avg(his))}${maxD.hi - minD.hi >= 4 ? `, warmest ${name(maxD)} at ${Td(maxD.hi)}` : ""}.`);
-    // compare with normals from the History tab's station, when we have them
-    const hist = store.get(`hist2.${S.loc.lat.toFixed(2)},${S.loc.lon.toFixed(2)}`, null);
-    const nrow = hist && hist.rows && [...hist.rows].reverse().find(r => r.nhi != null);
-    if (nrow) {
-      const dv = avg(his) - nrow.nhi, dd = Math.round(Math.abs(US() ? dv : dv * 5 / 9));
+    else out.push(`Highs stay pretty steady, ${US() ? `in the ${tens(avg(his))}` : `around ${Td(avg(his))}`}${maxD.hi - minD.hi >= 4 ? `, warmest ${name(maxD)} at ${Td(maxD.hi)}` : ""}.`);
+    // compare with the 1991-2020 normals for these same dates at the History tab's station
+    const nm = normalsByDate(), ns = nm ? D.map(d => nm[d.key.slice(5)]).filter(x => x != null) : [];
+    if (ns.length >= 3) {
+      const nn = avg(ns), dv = avg(his) - nn, dd = Math.round(Math.abs(US() ? dv : dv * 5 / 9));
       const mo = new Date().toLocaleDateString("en-US", { month: "long", timeZone: S.tz }), dom = +new Date().toLocaleDateString("en-US", { day: "numeric", timeZone: S.tz });
       const when = `${dom <= 10 ? "early" : dom <= 20 ? "mid" : "late"} ${mo}`;
-      out.push(Math.abs(dv) < 3 ? `That's about normal for ${when}.` : `That's ${dd}° ${dv > 0 ? "warmer" : "cooler"} than normal for ${when}, when highs usually run around ${Td(nrow.nhi)}.`);
+      out.push(Math.abs(dv) < 3 ? `That's about normal for ${when}.` : `That's ${dd}° ${dv > 0 ? "warmer" : "cooler"} than normal for ${when}, when highs usually run around ${Td(nn)}.`);
     }
     const cold = D.reduce((a, b) => (b.lo ?? 99) < (a.lo ?? 99) ? b : a);
     if (cold.lo != null && cold.lo <= 42) out.push(`Coldest night is ${name(cold)}, down to ${Td(cold.lo)}.`);
-    const wet = D.filter(d => d.pop >= 40);
-    if (wet.length) {
-      const top = wet.reduce((a, b) => b.pop > a.pop ? b : a), total = D.reduce((s, d) => s + (d.rain || 0), 0);
-      out.push(`Rain chances ${list(wet.map(name))}${wet.length > 1 ? `, best ${name(top)}` : ""} at ${Math.round(top.pop)}%${total >= .1 ? `, adding up to around ${US() ? total.toFixed(1) + '"' : Math.round(total * 25.4) + " mm"}` : ""}.`);
-    } else out.push(D.some(d => d.pop >= 20) ? "Just a slight chance of rain here and there." : "No rain in the forecast.");
+    out.push(this.rainWeek(D, name));
     const windy = D.filter(d => d.gust >= 30);
     if (windy.length) { const w = windy.reduce((a, b) => b.gust > a.gust ? b : a); out.push(`${name(w)} looks windy, with gusts near ${W(w.gust)}.`); }
     const score = d => 100 - (d.pop || 0) * .8 - Math.abs(d.hi - 70) * 2 - Math.max(0, (d.gust || 0) - 20) * 1.5;
     const best = D.slice(0, 6).reduce((a, b) => score(b) > score(a) ? b : a);
-    out.push(`Best day to get out: ${name(best)}, ${Td(best.hi)}${(best.pop || 0) < 20 ? " and dry" : ""}.`);
+    const bsky = (best.day && /^(sunny|mostly sunny|partly sunny|clear|mostly clear)$/i.test(best.day.shortForecast.trim())) ? best.day.shortForecast.trim().toLowerCase() : (best.pop || 0) < 20 ? "dry" : "";
+    out.push(`Best day to get out: ${name(best)}, ${Td(best.hi)}${bsky ? ` and ${bsky}` : ""}.`);
+    return out.join(" ");
+  },
+  // group wet days into storms, carry a storm that's already under way tonight, and total it from the NWS grid
+  rainWeek(D, name) {
+    const wetD = d => (d.pop || 0) >= 40;
+    const evs = [];
+    D.forEach((d, i) => { if (!wetD(d)) return; const l = evs[evs.length - 1]; if (l && l.e === i - 1) l.e = i; else evs.push({ s: i, e: i }); });
+    if (!evs.length) return D.some(d => d.pop >= 20) ? "Just a slight chance of rain here and there." : "No rain in the forecast.";
+    evs.forEach(ev => {
+      ev.days = D.slice(ev.s, ev.e + 1); ev.pop = Math.round(Math.max(...ev.days.map(d => d.pop)));
+      ev.amt = ev.days.reduce((s, d) => s + (dayRain(d, "qpf") ?? 0), 0); ev.snow = ev.days.reduce((s, d) => s + (dayRain(d, "snow") ?? 0), 0);
+      const txt = ev.days.map(d => [d.day, d.night].filter(Boolean).map(p => p.shortForecast).join(" ") || d.short).join(" ");
+      ev.kind = /snow|flurr|sleet/i.test(txt) ? (/rain|drizzle/i.test(txt) ? "rain and snow" : "snow") : "rain";
+    });
+    // "around 0.4 inches" for rain; snow totals when it's snow
+    const amtOf = (ev, tot, sn) => ev.kind === "rain" ? (tot >= 0.1 ? rainAmt(tot) : "") : sn >= 0.5 ? `${snowAmt(sn)} of snow` : "";
+    const P = nwsPeriods(), out = [];
+    const nearWet = P && P.slice(0, 2).some(p => !p.isDaytime && popOf(p) >= 50);
+    let rest = evs;
+    if (nearWet && evs[0].s === 0) {
+      const ev = evs[0], lastD = ev.days[ev.days.length - 1], tail = lastD.night && popOf(lastD.night) >= 40;
+      const end = tail ? new Date(lastD.night.endTime).getTime() : lastD.day ? new Date(lastD.day.endTime).getTime() : null;
+      const tot = end ? gridSum(S.d.grid && S.d.grid.qpf, Date.now(), end) : null, sn = end ? gridSum(S.d.grid && S.d.grid.snow, Date.now(), end) : null;
+      const a = amtOf(ev, tot ?? 0, sn ?? 0);
+      out.push(`The ${ev.kind} ${ev.kind === "rain and snow" ? "continue" : "continues"} ${ev.days.length > 1 ? "through " : ""}${name(lastD)}${tail ? ` and ${ev.kind === "rain and snow" ? "wind" : "winds"} down ${name(lastD)} night` : ""}${a ? `, ${a} in all from now` : ""}.`);
+      rest = evs.slice(1);
+    }
+    if (rest.length) {
+      const nm = ev => ev.days.length === 1 ? name(ev.days[0]) : ev.days.length === 2 ? `${name(ev.days[0])} into ${name(ev.days[1])}` : `${name(ev.days[0])} through ${name(ev.days[ev.days.length - 1])}`;
+      const pk = Math.max(...rest.map(e => e.pop)), tot = rest.reduce((s, e) => s + e.amt, 0), sn = rest.reduce((s, e) => s + e.snow, 0);
+      const kinds = [...new Set(rest.map(e => e.kind))], kind = kinds.length === 1 ? kinds[0] : "rain and snow", K = { kind, days: [] };
+      const lead = rest !== evs ? (pk >= 60 ? `More ${kind} likely` : `Another chance of ${kind}`) : pk >= 80 ? cap(kind) : pk >= 60 ? `${cap(kind)} likely` : `A chance of ${kind}`;
+      const names = rest.map(nm), joined = names.length > 1 ? names.slice(0, -1).join(", ") + " and again " + names[names.length - 1] : names[0];
+      const a = amtOf(K, tot, sn);
+      out.push(`${lead} ${joined}${a ? `, ${a}${rest.length > 1 ? " total" : ""}` : kind === "rain" && tot > 0 ? ", light amounts" : ""}.`);
+    }
     return out.join(" ");
   }
 };
@@ -147,3 +230,57 @@ const list = a => a.length <= 1 ? a.join("") : a.slice(0, -1).join(", ") + " and
 function nwsSky(t) { return String(t || "").toLowerCase().replace(/\b(slight )?chance\b/, (m, sl) => `a ${sl || ""}chance of`).replace(/\s+/g, " "); }
 function nwsGust(p) { if (!p) return 0; const m = /gusts as high as (\d+)/i.exec(p.detailedForecast || ""); return m ? +m[1] : 0; }
 function nwsWind(p) { const n = String(p && p.windSpeed || "").match(/\d+/g); return n ? Math.max(...n.map(Number)) : 0; }
+
+const WET = /rain|shower|drizzle|snow|sleet|storm|flurr|freezing|ice pellets|hail/i;
+const nwsPeriods = () => { const P = S.d.fc && S.d.fc.properties && S.d.fc.properties.periods; return P && P.length >= 3 ? P : null; };
+const popOf = p => (p && p.probabilityOfPrecipitation && p.probabilityOfPrecipitation.value) || 0;
+// NWS hourly periods overlapping a window
+function nwsHours(t0, t1) {
+  const hp = S.d.hr && S.d.hr.properties && S.d.hr.properties.periods; if (!hp) return [];
+  return hp.map(x => ({ ...x, t: new Date(x.startTime) })).filter(x => x.t.getTime() + 3600e3 > t0 && x.t.getTime() < t1);
+}
+// 0 dry, 1 a chance, 2 rain, 3 heavy
+function hrLvl(x) {
+  const t = x.shortForecast || "", pop = popOf(x);
+  if (pop < 25) return 0;
+  if (/heavy/i.test(t)) return 3;
+  if (/chance|likely|isolated|scattered/i.test(t) || !WET.test(t)) return 1;
+  return 2;
+}
+function precipNoun(t) {
+  t = String(t || "").toLowerCase();
+  const base = /sleet|wintry|rain and snow|snow and rain|freezing/.test(t) ? "mixed rain and snow" : /snow|flurr/.test(t) ? "snow" : /thunderstorm/.test(t) ? (/shower|rain/.test(t) ? "showers and thunderstorms" : "thunderstorms") : /drizzle/.test(t) ? "drizzle" : /shower/.test(t) ? "showers" : "rain";
+  return { base, full: /\blight\b/.test(t) && !/thunder|mixed/.test(base) ? `light ${base}` : base };
+}
+function skyOf(p) { const m = /\b(mostly sunny|partly sunny|mostly cloudy|partly cloudy|mostly clear|sunny|cloudy|clear)\b/i.exec(p.detailedForecast || p.shortForecast || ""); return m ? m[1].toLowerCase() : ""; }
+function rainAmt(x) {
+  if (!US()) { const mm = x * 25.4; return mm < 2 ? "under 2 mm" : mm < 10 ? `around ${Math.round(mm)} mm` : `around ${Math.round(mm / 5) * 5} mm`; }
+  if (x < 0.1) return "under a tenth of an inch";
+  const v = x < 0.975 ? Math.round(x * 20) / 20 : Math.round(x * 10) / 10;
+  return v === 1 ? "around an inch" : `around ${v < 1 ? v.toFixed(2).replace(/0$/, "") : v} inches`;
+}
+function snowAmt(x) {
+  if (!US()) { const cm = x * 2.54; return cm < 2 ? "around a centimeter" : `around ${Math.round(cm)} cm`; }
+  if (x < 1) return "under an inch"; const v = Math.round(x); return v === 1 ? "around an inch" : `around ${v} inches`;
+}
+const DIRWORD = { N: "north", NNE: "north", NE: "northeast", ENE: "east", E: "east", ESE: "east", SE: "southeast", SSE: "south", S: "south", SSW: "south", SW: "southwest", WSW: "west", W: "west", WNW: "west", NW: "northwest", NNW: "north" };
+function windTxt(p) {
+  const g = nwsGust(p), w = nwsWind(p), d = DIRWORD[p.windDirection] ? DIRWORD[p.windDirection] + " " : "";
+  if (g >= 30) return `${d}wind gusting to ${W(g)}`;
+  if (w >= 20) { const n = String(p.windSpeed).match(/\d+/g).map(Number); return `${d}wind ${n.map(Wn).join(" to ")} ${Wu()}`; }
+  if (g >= 25) return `gusts to ${W(g)}`;
+  return "";
+}
+// rain (or snow) for a forecast day, 6am to 6am like NWS days, from the grid when it reaches that far
+function dayRain(d, layer = "qpf") {
+  const a = d.day ? new Date(d.day.startTime).getTime() : d.night ? new Date(d.night.startTime).getTime() - 12 * 3600e3 : null;
+  const q = a != null ? gridSum(S.d.grid && S.d.grid[layer], a, a + 24 * 3600e3) : null;
+  return q != null ? q : layer === "qpf" ? d.rain : null;
+}
+// month-day -> normal high, from the cached station history (normals repeat every year, so last year's rows cover the coming weeks)
+function normalsByDate() {
+  const hist = store.get(`hist2.${S.loc.lat.toFixed(2)},${S.loc.lon.toFixed(2)}`, null);
+  if (!hist || !hist.rows) return null;
+  const m = {}; hist.rows.forEach(r => { if (r.nhi != null) m[r.d.slice(5)] = r.nhi; });
+  return Object.keys(m).length ? m : null;
+}
