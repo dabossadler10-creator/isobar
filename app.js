@@ -365,96 +365,84 @@ function renderAlertsBanner() {
 function safe(fn) { try { fn(); } catch (e) { console.error(e); } }
 const esc = s => String(s ?? "").replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
 
-// hourly chance of precip at a time: NWS hourly first, the model's hourly chance outside NWS coverage
-function popLookup() {
-  const hp = S.d.hr && S.d.hr.properties && S.d.hr.properties.periods;
-  if (hp && hp.length) {
-    const m = new Map(hp.map(p => [Math.floor(new Date(p.startTime).getTime() / 3600e3), p]));
-    return { src: "NWS", at: ms => { const p = m.get(Math.floor(ms / 3600e3)); return p ? { pop: (p.probabilityOfPrecipitation && p.probabilityOfPrecipitation.value) || 0, text: p.shortForecast || "" } : null; } };
-  }
-  const h = S.d.om && S.d.om.hourly;
-  if (h) {
-    const m = new Map(h.time.map((t, i) => [Math.floor(t / 3600), i]));
-    return { src: "model", at: ms => { const i = m.get(Math.floor(ms / 3600e3)); return i == null ? null : { pop: h.precipitation_probability[i] || 0, text: wmoText(h.weather_code[i]) }; } };
-  }
-  return { src: "", at: () => null };
-}
 const DROP = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3c3 4.5 6 7.8 6 11a6 6 0 0 1-12 0c0-3.2 3-6.5 6-11z"/></svg>';
+// "0.08 in" / "2.0 mm"
+const amtShort = x => US() ? `${x.toFixed(2)} in` : `${x * 25.4 < 10 ? (x * 25.4).toFixed(1) : Math.round(x * 25.4)} mm`;
+const rateTxt = r => US() ? `${r.toFixed(2)} in/hr` : `${(r * 25.4).toFixed(1)} mm/hr`;
+// How much rain, and when, over the next 6 hours: HRRR 15-minute amounts, with the NWS grid's total as a cross-check.
+// Chance of rain lives in the Hourly card, so it isn't repeated here.
 function renderMinutely() {
-  const el = $("#cMin"), m = S.d.om && S.d.om.minutely_15, pl = popLookup();
+  const el = $("#cMin"), m = S.d.om && S.d.om.minutely_15;
   // a fixed 24-slot grid from the current 15 minutes, so old data leaves blank slots instead of stretching the bars
   const N = 24, STEP = 900, t0 = Math.floor(Date.now() / 1000 / STEP) * STEP, off = (S.d.om && S.d.om.utc_offset_seconds) || 0;
   const val = new Map(); if (m) m.time.forEach((t, i) => val.set(t, m.precipitation[i]));
-  const slots = Array.from({ length: N }, (_, i) => {
-    const t = t0 + i * STEP, v = val.get(t), c = pl.at(t * 1000);
-    return { t: new Date(t * 1000), top: (t + off) % 3600 === 0, r: v == null ? null : v * 4, pop: c ? c.pop : null, text: c ? c.text : "" };
-  });
-  const known = slots.filter(s => s.r != null).length, hasPop = slots.some(s => s.pop != null);
-  const srcTxt = [m ? (S.d.pts ? "HRRR 15-min" : "Model 15-min") : "", hasPop ? `${pl.src === "NWS" ? "NWS" : "model"} chance` : ""].filter(Boolean).join(" · ");
-  const label = `<div class="label">${DROP}Next 6 hours<span class="src">${srcTxt}</span></div>`;
-  if (!known && !hasPop) { el.innerHTML = label + `<div class="err">Precipitation timing isn't available right now.</div>`; $("#hNow").innerHTML = ""; return; }
-
+  const slots = Array.from({ length: N }, (_, i) => { const t = t0 + i * STEP, v = val.get(t); return { t: new Date(t * 1000), top: (t + off) % 3600 === 0, amt: v == null ? null : v, r: v == null ? null : v * 4 }; });
+  const known = slots.filter(s => s.r != null).length;
+  const end = new Date((t0 + N * STEP) * 1000), endClock = clock(end);
+  const hrTxt = (() => { const hp = S.d.hr && S.d.hr.properties && S.d.hr.properties.periods; return hp ? hp.filter(p => { const t = new Date(p.startTime).getTime(); return t + 3600e3 > t0 * 1000 && t < end.getTime(); }).map(p => p.shortForecast).join(" ") : ""; })();
   const c = S.cur || {};
-  const winter = hasPop ? slots.some(s => /snow|sleet|flurr/i.test(s.text)) && !slots.some(s => /rain|drizzle/i.test(s.text)) : (c.t ?? 50) <= 33;
+  const winter = hrTxt ? /snow|sleet|flurr/i.test(hrTxt) && !/rain|drizzle/i.test(hrTxt) : (c.t ?? 50) <= 33;
   const kind = winter ? "snow" : "rain";
+  // NWS gridded forecast for the same six hours (liquid), prorated from its 6-hour blocks
+  const nws = gridSum(S.d.grid && S.d.grid.qpf, t0 * 1000, end.getTime());
+  const nwsTxt = nws == null ? "" : nws < 0.01 ? "no measurable rain" : `about ${amtShort(nws)}`;
+  const label = `<div class="label">${DROP}Next 6 hours<span class="src">${m ? (S.d.pts ? "HRRR 15-min" : "Model 15-min") : nws != null ? "NWS grid" : ""}</span></div>`;
+
+  if (known < 8) { // no usable 15-minute data: say so plainly and fall back to the NWS amount
+    const head = nws == null ? "Rain timing isn't available right now" : nws < 0.01 ? `Little or no ${kind} expected through ${endClock}` : `About ${amtShort(nws)} of ${kind} expected through ${endClock}`;
+    el.innerHTML = label + `<div class="msum">${head}</div><div class="msub">${S.offline ? "Offline. 15-minute timing comes back when you reconnect." : "15-minute timing didn't load. Pull down to refresh."}${nws != null ? " The total is from the NWS forecast grid." : ""}</div>`;
+    $("#hNow").innerHTML = ""; return;
+  }
   const wet = r => r != null && r >= 0.01;
   const inten = pk => pk > .3 ? `heavy ${kind}` : pk > .1 ? kind : `light ${kind}`;
-  // rain episodes in the model run, bridging single dry 15-minute gaps
-  const eps = []; let ep = null;
+  const eps = []; let ep = null; // rain episodes, bridging single dry 15-minute gaps
   slots.forEach((s, i) => { if (!wet(s.r)) return; if (ep && i - ep.e <= 2) { ep.e = i; ep.pk = Math.max(ep.pk, s.r); } else eps.push(ep = { s: i, e: i, pk: s.r }); });
-  const at = i => clock(slots[i].t), endClock = clock(new Date((t0 + N * STEP) * 1000));
-  const pops = slots.map(s => s.pop ?? 0), pmax = Math.round(Math.max(...pops)), p0 = Math.round(pops[0]);
+  const at = i => clock(slots[i].t);
+  const total = slots.reduce((a, s) => a + (s.amt || 0), 0);
   const obsWet = c.src === "obs" && c.time && Date.now() - c.time < 90 * 60e3 && /rain|drizzle|shower|thunder|snow|sleet|hail|precip/i.test(c.text || "");
-  const little = !eps.length || eps.every(e => e.e - e.s <= 1);
 
-  // the trend in the hourly chance, e.g. "54% now, 76% from 4pm"
-  const popTrend = () => {
-    if (!hasPop || pmax < 20) return "";
-    const st = []; slots.forEach((s, i) => { if (s.pop == null) return; const l = st[st.length - 1]; if (!l || Math.abs(l.p - s.pop) >= 10) st.push({ i, p: Math.round(s.pop) }); });
-    if (st.length === 1) return `Chance of ${kind} holds near ${st[0].p}% through ${endClock}.`;
-    return `Chance of ${kind}: ` + st.slice(0, 3).map((x, k) => k === 0 && x.i === 0 ? `${x.p}% now` : `${x.p}% from ${hourLbl(slots[x.i].t)}`).join(", ") + ".";
-  };
-  let head, sub = "", signal = true;
-  if (known < 12 && !hasPop) {
-    head = S.offline ? "Rain timing updates when you're back online" : "Updating rain timing…"; signal = false;
-  } else if (eps.length && eps[0].s === 0) { // the model has it falling now
+  let head, sub = [], signal = true;
+  if (eps.length && eps[0].s === 0) { // falling now
     const e0 = eps[0], stop = e0.e + 1 < N ? at(e0.e + 1) : null, early = Math.max(slots[0].r || 0, slots[1].r || 0);
     if (e0.pk > .3 && early <= .1) head = `${cap(inten(early))} now, turning heavy around ${at(slots.findIndex(s => (s.r || 0) > .3))}`;
     else head = stop ? `${cap(inten(e0.pk))} ending around ${stop}` : `${cap(inten(e0.pk))} for at least the next 6 hours`;
     if (stop && eps[1]) head += `, more around ${at(eps[1].s)}`;
-    sub = popTrend();
-  } else if (obsWet) { // the station sees it even though the model doesn't
+  } else if (obsWet) {
     head = `${/snow/i.test(c.text) ? "Snow" : /drizzle/i.test(c.text) ? "Drizzle" : "Rain"} reported nearby now${eps.length ? `, more around ${at(eps[0].s)}` : ""}`;
-    sub = popTrend() + (little ? " The HRRR shows little more here, so it may not last." : "");
+    if (!eps.length) sub.push(`The HRRR has no more falling here through ${endClock}.`);
   } else if (eps.length) {
     const e0 = eps[0];
-    head = e0.e - e0.s <= 1 && !eps[1] ? `A brief ${winter ? "snow " : ""}shower possible around ${at(e0.s)}` : `${cap(inten(e0.pk))} starting around ${at(e0.s)}`;
-    sub = popTrend() + (little && pmax >= 50 ? " The HRRR shows little rain here, so timing is uncertain." : "");
-  } else if (hasPop && pmax >= 50) {
-    const i50 = pops.findIndex(p => p >= 50);
-    head = i50 === 0 ? `${p0}% chance of ${kind} now${pmax - p0 >= 10 ? `, ${pmax}% by ${hourLbl(slots[pops.findIndex(p => p >= pmax)].t)}` : ""}` : `${cap(kind)} chances rise to ${pmax}% by ${hourLbl(slots[i50].t)}`;
-    if (m && known >= 12) sub = `The HRRR model has no ${kind} here through ${endClock}, so it may hold off.`;
-  } else if (hasPop && pmax >= 25) {
-    head = `Mostly dry, with a ${pmax}% chance of ${winter ? "snow" : "a shower"}`; signal = false;
+    head = e0.e - e0.s <= 1 && !eps[1] ? `A brief ${winter ? "snow " : ""}shower around ${at(e0.s)}` : `${cap(inten(e0.pk))} starting around ${at(e0.s)}`;
+  } else if (nws != null && nws >= 0.02) {
+    head = `No ${kind} in the HRRR through ${endClock}`; signal = false;
   } else { head = `No ${kind} expected for the next 6 hours`; signal = false; }
+  if (eps.length) {
+    const pk = slots.reduce((a, s, i) => (s.r || 0) > (slots[a].r || 0) ? i : a, 0);
+    if (slots[pk].r > .1) sub.push(`Heaviest around ${at(pk)}, ${rateTxt(slots[pk].r)}.`);
+  }
+  // NWS total when it tells you something the bars don't
+  if (nws != null && (total >= 0.01 || nws >= 0.02)) {
+    const far = total < 0.01 || nws / Math.max(total, 0.005) >= 2 || total / Math.max(nws, 0.005) >= 2;
+    if (far && Math.abs(nws - total) >= 0.02) sub.push(total < 0.01 ? `The NWS forecast has ${nwsTxt} over the same stretch, so a few showers are still possible.` : `The NWS forecast has ${nwsTxt} over the same stretch.`);
+  }
 
   const bars = slots.map((s, i) => {
     const col = `grid-column:${i + 1}`;
     if (s.r == null) return `<i class="na" style="${col}"></i>`;
     const w = wet(s.r), hgt = w ? Math.max(10, Math.min(100, Math.pow(s.r / .4, .55) * 100)) : 3;
-    return `<i class="${w ? "" : "dry"}" style="${col};height:${hgt.toFixed(0)}%" title="${clock(s.t)}: ${US() ? s.r.toFixed(2) + " in/hr" : (s.r * 25.4).toFixed(1) + " mm/hr"}"></i>`;
+    return `<i class="${w ? "" : "dry"}" style="${col};height:${hgt.toFixed(0)}%" title="${clock(s.t)}: ${amtShort(s.amt)} (${rateTxt(s.r)})"></i>`;
   }).join("");
-  // shading behind the bars for the hourly chance, one block per run of equal chance
-  let shade = "";
-  if (hasPop) for (let a = 0; a < N;) { let b = a; while (b + 1 < N && slots[b + 1].pop === slots[a].pop) b++; const p = slots[a].pop; if (p != null && p >= 10) shade += `<b style="grid-column:${a + 1}/${b + 2};height:${Math.round(p)}%"></b>`; a = b + 1; }
-  const showPop = hasPop && pmax >= 20;
-  let ticks = `<span style="grid-column:1/span 3">Now</span>`, popRow = showPop ? `<em style="grid-column:1/span 3">${p0}%</em>` : "";
-  slots.forEach((s, i) => {
-    if (!s.top || i < 3 || i > 22) return; // keep labels off "Now" and inside the card
-    ticks += `<span style="grid-column:${i + 1}/span 3">${hourLbl(s.t)}</span>`;
-    if (showPop) popRow += `<em style="grid-column:${i + 1}/span 3">${Math.round(s.pop ?? 0)}%</em>`;
-  });
-  el.innerHTML = label + `<div class="msum">${head}</div>${sub ? `<div class="msub">${sub}</div>` : ""}<div class="mcast" role="img" aria-label="${esc(head)}">${shade}${bars}</div><div class="mticks">${ticks}${popRow}</div>`;
+  // running total across the six hours, drawn over the bars
+  let acc = "";
+  if (total >= 0.01) {
+    const scale = Math.max(total, US() ? 0.1 : 0.1) * 1.08; let run = 0;
+    const pts = [[0, 70]].concat(slots.map((s, i) => { run += s.amt || 0; return [i + 1, +(70 - run / scale * 68).toFixed(2)]; }));
+    acc = `<svg class="macc" viewBox="0 0 24 70" preserveAspectRatio="none" aria-hidden="true"><polyline points="${pts.map(p => p.join(",")).join(" ")}" vector-effect="non-scaling-stroke"/></svg>`;
+  }
+  let ticks = `<span style="grid-column:1/span 3">Now</span>`;
+  slots.forEach((s, i) => { if (s.top && i >= 3 && i <= 22) ticks += `<span style="grid-column:${i + 1}/span 3">${hourLbl(s.t)}</span>`; });
+  const stat = total >= 0.01 ? `<div class="mstat"><b>${US() ? total.toFixed(2) + "″" : amtShort(total)}</b><small>next 6 hr</small></div>` : "";
+  el.innerHTML = label + `<div class="mhead"><div class="msum">${head}</div>${stat}</div>${sub.length ? `<div class="msub">${sub.join(" ")}</div>` : ""}<div class="mcast" role="img" aria-label="${esc(head)}">${bars}${acc}</div><div class="mticks">${ticks}</div>${acc ? `<div class="mlegend"><span><i></i>Rain per 15 min</span><span><i class="ln"></i>Running total</span></div>` : ""}`;
   $("#hNow").innerHTML = signal ? DROP + head : "";
 }
 
@@ -793,9 +781,11 @@ async function loadAll() {
   try {
     // when one source fails, keep this place's last good copy of it for a while rather than blanking the card
     const k = snapKey(), prev = S.d && S.d.k === k ? S.d : null;
-    const keep = (name, ms) => { const x = prev && prev[name]; return x && x.fetched && Date.now() - x.fetched < ms ? x : null; };
+    const keep = (name, ms) => { const x = prev && prev[name]; return x && Date.now() - (x.fetched || prev.at || 0) < ms ? x : null; };
     const stamp = x => { if (x) x.fetched = Date.now(); return x; };
-    const omP = getJSON(omUrl(la, lo)).then(stamp).catch(() => null), aqP = getJSON(aqUrl(la, lo)).then(stamp).catch(() => null);
+    // Open-Meteo drives the 15-minute rain bars; one quick retry covers most dropped requests on cellular
+    const retry = (url, ms) => getJSON(url, {}, ms).catch(() => new Promise(r => setTimeout(r, 1500)).then(() => getJSON(url, {}, ms)));
+    const omP = retry(omUrl(la, lo), 15000).then(stamp).catch(() => null), aqP = getJSON(aqUrl(la, lo)).then(stamp).catch(() => null);
     let pts = null; try { pts = await nws(`/points/${la},${lo}`, 0); } catch (e) {}
     let fc = null, hr = null, obs = null, alerts = null, afd = null, grid = null;
     if (pts) {
